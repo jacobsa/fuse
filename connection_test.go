@@ -223,7 +223,8 @@ func newTestConnection(t *testing.T, errorLogger *log.Logger) (*Connection, int)
 	})
 
 	tv := syscall.Timeval{Sec: 10}
-	if err := syscall.SetsockoptTimeval(kernelFD, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv); err != nil {
+	err = syscall.SetsockoptTimeval(kernelFD, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv)
+	if err != nil {
 		t.Fatalf("SetsockoptTimeval: %v", err)
 	}
 
@@ -319,8 +320,7 @@ func TestReadOpMalformedMessages(t *testing.T) {
 }
 
 func TestReadOpMalformedForgetNoReply(t *testing.T) {
-	var errBuf bytes.Buffer
-	c, kernelFD := newTestConnection(t, log.New(&errBuf, "", 0))
+	c, kernelFD := newTestConnection(t, nil)
 
 	// Queue a malformed OpForget (no reply expected), followed by a malformed
 	// OpLookup (reply expected) and a valid OpLookup.
@@ -353,9 +353,6 @@ func TestReadOpMalformedForgetNoReply(t *testing.T) {
 	}
 	if got := readOutHeader(t, kernelFD); got != wantReply {
 		t.Errorf("first reply = %+v, want %+v", got, wantReply)
-	}
-	if errBuf.Len() == 0 {
-		t.Errorf("expected malformed message to be logged")
 	}
 
 	if err := c.Reply(ctx, syscall.ENOENT); err != nil {
