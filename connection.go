@@ -468,6 +468,10 @@ func (c *Connection) NumReaders() int {
 // context that should be used for work related to the op. It returns io.EOF if
 // the kernel has closed the connection.
 //
+// Malformed incoming messages (other than OpInit) are logged, answered with EIO
+// when the kernel expects a response, and skipped so callers such as ServeOps
+// keep running. A malformed OpInit returns an error after replying with EIO.
+//
 // If err != nil, the user is responsible for later calling c.Reply with the
 // returned context.
 //
@@ -489,8 +493,12 @@ func (c *Connection) ReadOp() (_ context.Context, op interface{}, _ error) {
 		outMsg := c.getOutMessage()
 		op, err = convertInMessage(&c.cfg, inMsg, outMsg, c.protocol)
 		if err != nil {
-			c.putOutMessage(outMsg)
-			return nil, nil, fmt.Errorf("convertInMessage: %v", err)
+			opcode := inMsg.Header().Opcode
+			c.rejectMalformedMessage(inMsg, outMsg, err)
+			if opcode == fusekernel.OpInit {
+				return nil, nil, fmt.Errorf("convertInMessage: %v", err)
+			}
+			continue
 		}
 
 		// Choose an ID for this operation for the purposes of logging, and log it.
@@ -514,6 +522,57 @@ func (c *Connection) ReadOp() (_ context.Context, op interface{}, _ error) {
 
 		// Return the op to the user.
 		return ctx, op, nil
+	}
+}
+
+// Log a malformed incoming message, reply with EIO if the kernel expects a
+// response, and return both message buffers to their freelists.
+//
+// LOCKS_EXCLUDED(c.mu)
+func (c *Connection) rejectMalformedMessage(
+	inMsg *buffer.InMessage,
+	outMsg *buffer.OutMessage,
+	convertErr error) {
+	defer c.putInMessage(inMsg)
+	defer c.putOutMessage(outMsg)
+
+	unique := inMsg.Header().Unique
+	opcode := inMsg.Header().Opcode
+
+	if c.errorLogger != nil {
+		c.errorLogger.Printf(
+			"Op 0x%08x (opcode %d)] -> Malformed message: %q",
+			unique,
+			opcode,
+			convertErr)
+	}
+
+	// Do not reply to ops for which the kernel expects no response.
+	// Keep in sync with the no-response cases in kernelResponse (conversions.go).
+	switch opcode {
+	case fusekernel.OpForget, fusekernel.OpBatchForget, fusekernel.OpInterrupt:
+		return
+	}
+
+	// Reply with EIO so the kernel does not wait indefinitely on this request
+	// ID. On Linux < 6.14, fuse_dentry_revalidate() treats an EIO lookup reply
+	// as dentry invalidation and retries with a fresh lookup.
+	outMsg.Reset()
+	h := outMsg.OutHeader()
+	h.Unique = unique
+	h.Error = -int32(syscall.EIO)
+	h.Len = uint32(buffer.OutMessageHeaderSize)
+
+	// ENOENT means the kernel already dropped the request (e.g. it was
+	// interrupted).
+	if err := c.writeOutMessage(outMsg); err != nil && err != syscall.ENOENT {
+		if c.errorLogger != nil {
+			c.errorLogger.Printf(
+				"Op 0x%08x (opcode %d)] -> writeMessage: %v",
+				unique,
+				opcode,
+				err)
+		}
 	}
 }
 
