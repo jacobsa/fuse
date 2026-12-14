@@ -15,10 +15,19 @@
 package fuse
 
 import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"log"
+	"os"
 	"strings"
+	"syscall"
 	"testing"
+	"unsafe"
 
+	"github.com/jacobsa/fuse/fuseops"
 	"github.com/jacobsa/fuse/internal/buffer"
+	"github.com/jacobsa/fuse/internal/fusekernel"
 )
 
 func TestSanitizeMaxPagesAndWrite(t *testing.T) {
@@ -166,5 +175,182 @@ func TestConnectionNumReaders(t *testing.T) {
 				t.Errorf("NumReaders() = %d, want %d", got, tc.want)
 			}
 		})
+	}
+}
+
+func buildInMessage(opcode uint32, unique uint64, nodeID uint64, payload []byte) []byte {
+	hdrSize := int(unsafe.Sizeof(fusekernel.InHeader{}))
+	buf := make([]byte, hdrSize+len(payload))
+	hdr := (*fusekernel.InHeader)(unsafe.Pointer(&buf[0]))
+	hdr.Len = uint32(len(buf))
+	hdr.Opcode = opcode
+	hdr.Unique = unique
+	hdr.Nodeid = nodeID
+	copy(buf[hdrSize:], payload)
+	return buf
+}
+
+func readOutHeader(t *testing.T, fd int) fusekernel.OutHeader {
+	t.Helper()
+	var buf [64]byte
+	n, err := syscall.Read(fd, buf[:])
+	if err != nil {
+		t.Fatalf("read reply: %v", err)
+	}
+	if n != buffer.OutMessageHeaderSize {
+		t.Fatalf("reply size = %d, want %d", n, buffer.OutMessageHeaderSize)
+	}
+	return fusekernel.OutHeader{
+		Len:    binary.LittleEndian.Uint32(buf[0:4]),
+		Error:  int32(binary.LittleEndian.Uint32(buf[4:8])),
+		Unique: binary.LittleEndian.Uint64(buf[8:16]),
+	}
+}
+
+func newTestConnection(t *testing.T, errorLogger *log.Logger) (*Connection, int) {
+	t.Helper()
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_DGRAM, 0)
+	if err != nil {
+		t.Fatalf("Socketpair: %v", err)
+	}
+	kernelFD := fds[0]
+	devFile := os.NewFile(uintptr(fds[1]), "test-dev-fuse")
+	t.Cleanup(func() {
+		_ = devFile.Close()
+		_ = syscall.Close(kernelFD)
+	})
+
+	c := &Connection{
+		cfg:              MountConfig{OpContext: context.Background()},
+		errorLogger:      errorLogger,
+		dev:              devFile,
+		cancelFuncs:      make(map[uint64]func()),
+		inMessageBufSize: buffer.GetPageSize() + buffer.MaxWriteSize,
+	}
+	return c, kernelFD
+}
+
+func TestReadOpMalformedMessages(t *testing.T) {
+	renameSingleNul := make([]byte, int(unsafe.Sizeof(fusekernel.RenameIn{}))+4)
+	copy(renameSingleNul[unsafe.Sizeof(fusekernel.RenameIn{}):], []byte("abc\x00"))
+
+	tests := []struct {
+		name    string
+		opcode  uint32
+		payload []byte
+	}{
+		{
+			name:    "non-NUL-terminated OpLookup",
+			opcode:  fusekernel.OpLookup,
+			payload: []byte("Error12345"),
+		},
+		{
+			name:    "embedded-NUL OpLookup",
+			opcode:  fusekernel.OpLookup,
+			payload: []byte("Error.log\x00junk\x00"),
+		},
+		{
+			name:    "empty OpLookup",
+			opcode:  fusekernel.OpLookup,
+			payload: nil,
+		},
+		{
+			name:    "single-NUL OpSymlink",
+			opcode:  fusekernel.OpSymlink,
+			payload: []byte("onlyone\x00"),
+		},
+		{
+			name:    "single-NUL OpRename",
+			opcode:  fusekernel.OpRename,
+			payload: renameSingleNul,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var errBuf bytes.Buffer
+			c, kernelFD := newTestConnection(t, log.New(&errBuf, "", 0))
+
+			bad := buildInMessage(tc.opcode, 101, 1, tc.payload)
+			good := buildInMessage(fusekernel.OpLookup, 102, 1, []byte("ok.log\x00"))
+			for _, msg := range [][]byte{bad, good} {
+				if _, err := syscall.Write(kernelFD, msg); err != nil {
+					t.Fatalf("write msg: %v", err)
+				}
+			}
+
+			_, op, err := c.ReadOp()
+			if err != nil {
+				t.Fatalf("ReadOp returned error: %v", err)
+			}
+			lookup, ok := op.(*fuseops.LookUpInodeOp)
+			if !ok {
+				t.Fatalf("got op %T, want *fuseops.LookUpInodeOp", op)
+			}
+			if lookup.Name != "ok.log" || lookup.OpContext.FuseID != 102 {
+				t.Fatalf("got lookup %+v, want Name=ok.log FuseID=102", lookup)
+			}
+			c.finishOp(fusekernel.OpLookup, 102)
+
+			out := readOutHeader(t, kernelFD)
+			if out.Unique != 101 || out.Error != -int32(syscall.EIO) {
+				t.Errorf("reply = %+v, want Unique=101 Error=%d", out, -int32(syscall.EIO))
+			}
+			if !strings.Contains(errBuf.String(), "0x00000065") {
+				t.Errorf("error log missing request ID: %q", errBuf.String())
+			}
+		})
+	}
+}
+
+func TestReadOpMalformedNoReplyOpSkipsReply(t *testing.T) {
+	var errBuf bytes.Buffer
+	c, kernelFD := newTestConnection(t, log.New(&errBuf, "", 0))
+
+	// Queue a malformed OpForget (no reply expected), followed by a malformed
+	// OpLookup (reply expected) and a valid OpLookup.
+	msgs := [][]byte{
+		buildInMessage(fusekernel.OpForget, 201, 1, []byte{1, 2}),
+		buildInMessage(fusekernel.OpLookup, 202, 1, []byte("truncated")),
+		buildInMessage(fusekernel.OpLookup, 203, 1, []byte("ok.log\x00")),
+	}
+	for _, msg := range msgs {
+		if _, err := syscall.Write(kernelFD, msg); err != nil {
+			t.Fatalf("write msg: %v", err)
+		}
+	}
+
+	_, op, err := c.ReadOp()
+	if err != nil {
+		t.Fatalf("ReadOp returned error: %v", err)
+	}
+	lookup, ok := op.(*fuseops.LookUpInodeOp)
+	if !ok || lookup.Name != "ok.log" || lookup.OpContext.FuseID != 203 {
+		t.Fatalf("got op %T (%+v), want LookUpInodeOp Name=ok.log FuseID=203", op, op)
+	}
+	c.finishOp(fusekernel.OpLookup, 203)
+
+	// The first reply on the socket must be for OpLookup 202, confirming no
+	// reply was sent for OpForget 201.
+	out := readOutHeader(t, kernelFD)
+	if out.Unique != 202 || out.Error != -int32(syscall.EIO) {
+		t.Errorf("first reply = %+v, want Unique=202 Error=%d", out, -int32(syscall.EIO))
+	}
+}
+
+func TestReadOpMalformedInitReturnsError(t *testing.T) {
+	c, kernelFD := newTestConnection(t, nil)
+
+	if _, err := syscall.Write(kernelFD, buildInMessage(fusekernel.OpInit, 1, 0, []byte{1, 2})); err != nil {
+		t.Fatalf("write msg: %v", err)
+	}
+
+	if _, _, err := c.ReadOp(); err == nil {
+		t.Fatalf("ReadOp returned nil error for malformed OpInit, want error")
+	}
+
+	out := readOutHeader(t, kernelFD)
+	if out.Unique != 1 || out.Error != -int32(syscall.EIO) {
+		t.Errorf("reply = %+v, want Unique=1 Error=%d", out, -int32(syscall.EIO))
 	}
 }

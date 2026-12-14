@@ -46,7 +46,7 @@ func convertInMessage(
 	case fusekernel.OpLookup:
 		buf := inMsg.ConsumeBytes(inMsg.Len())
 		n := len(buf)
-		if n == 0 || buf[n-1] != '\x00' {
+		if n == 0 || bytes.IndexByte(buf, '\x00') != n-1 {
 			return nil, errors.New("Corrupt OpLookup")
 		}
 
@@ -255,7 +255,7 @@ func convertInMessage(
 			return nil, errors.New("Corrupt OpSymlink")
 		}
 		i := bytes.IndexByte(names, '\x00')
-		if i < 0 {
+		if i < 0 || i == len(names)-1 {
 			return nil, errors.New("Corrupt OpSymlink")
 		}
 		newName, target := names[0:i], names[i+1:len(names)-1]
@@ -300,7 +300,7 @@ func convertInMessage(
 			return nil, errors.New("Corrupt OpRename")
 		}
 		i := bytes.IndexByte(names, '\x00')
-		if i < 0 {
+		if i < 0 || i == len(names)-1 {
 			return nil, errors.New("Corrupt OpRename")
 		}
 		oldName, newName := names[:i], names[i+1:len(names)-1]

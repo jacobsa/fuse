@@ -489,8 +489,12 @@ func (c *Connection) ReadOp() (_ context.Context, op interface{}, _ error) {
 		outMsg := c.getOutMessage()
 		op, err = convertInMessage(&c.cfg, inMsg, outMsg, c.protocol)
 		if err != nil {
-			c.putOutMessage(outMsg)
-			return nil, nil, fmt.Errorf("convertInMessage: %v", err)
+			opcode := inMsg.Header().Opcode
+			c.rejectMalformedMessage(inMsg, outMsg, err)
+			if opcode == fusekernel.OpInit {
+				return nil, nil, fmt.Errorf("convertInMessage: %v", err)
+			}
+			continue
 		}
 
 		// Choose an ID for this operation for the purposes of logging, and log it.
@@ -514,6 +518,54 @@ func (c *Connection) ReadOp() (_ context.Context, op interface{}, _ error) {
 
 		// Return the op to the user.
 		return ctx, op, nil
+	}
+}
+
+// Log a malformed incoming message, reply with EIO if the kernel expects a
+// response, and return both message buffers to their freelists.
+//
+// LOCKS_EXCLUDED(c.mu)
+func (c *Connection) rejectMalformedMessage(
+	inMsg *buffer.InMessage,
+	outMsg *buffer.OutMessage,
+	convertErr error) {
+	defer c.putInMessage(inMsg)
+	defer c.putOutMessage(outMsg)
+
+	unique := inMsg.Header().Unique
+	opcode := inMsg.Header().Opcode
+
+	if c.errorLogger != nil {
+		c.errorLogger.Printf(
+			"Op 0x%08x (opcode %d)] -> Malformed message: %v",
+			unique,
+			opcode,
+			convertErr)
+	}
+
+	// Do not reply to ops for which the kernel expects no response.
+	switch opcode {
+	case fusekernel.OpForget, fusekernel.OpBatchForget, fusekernel.OpInterrupt:
+		return
+	}
+
+	// Reply with EIO so the kernel does not wait indefinitely on this request
+	// ID. On Linux < 6.14, fuse_dentry_revalidate() treats an EIO lookup reply
+	// as dentry invalidation and retries with a fresh lookup.
+	outMsg.Reset()
+	h := outMsg.OutHeader()
+	h.Unique = unique
+	h.Error = -int32(syscall.EIO)
+	h.Len = uint32(buffer.OutMessageHeaderSize)
+
+	if err := c.writeOutMessage(outMsg); err != nil && err != syscall.ENOENT {
+		if c.errorLogger != nil {
+			c.errorLogger.Printf(
+				"Op 0x%08x (opcode %d)] -> writeMessage: %v",
+				unique,
+				opcode,
+				err)
+		}
 	}
 }
 
