@@ -537,7 +537,7 @@ func (c *Connection) rejectMalformedMessage(
 
 	if c.errorLogger != nil {
 		c.errorLogger.Printf(
-			"Op 0x%08x (opcode %d)] -> Malformed message: %v",
+			"Op 0x%08x (opcode %d)] -> Malformed message: %q",
 			unique,
 			opcode,
 			convertErr)

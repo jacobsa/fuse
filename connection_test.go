@@ -17,7 +17,6 @@ package fuse
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"log"
 	"os"
 	"strings"
@@ -179,14 +178,13 @@ func TestConnectionNumReaders(t *testing.T) {
 }
 
 func buildInMessage(opcode uint32, unique uint64, nodeID uint64, payload []byte) []byte {
-	hdrSize := int(unsafe.Sizeof(fusekernel.InHeader{}))
-	buf := make([]byte, hdrSize+len(payload))
+	buf := make([]byte, fusekernel.InHeaderSize+len(payload))
 	hdr := (*fusekernel.InHeader)(unsafe.Pointer(&buf[0]))
 	hdr.Len = uint32(len(buf))
 	hdr.Opcode = opcode
 	hdr.Unique = unique
 	hdr.Nodeid = nodeID
-	copy(buf[hdrSize:], payload)
+	copy(buf[fusekernel.InHeaderSize:], payload)
 	return buf
 }
 
@@ -200,16 +198,16 @@ func readOutHeader(t *testing.T, fd int) fusekernel.OutHeader {
 	if n != buffer.OutMessageHeaderSize {
 		t.Fatalf("reply size = %d, want %d", n, buffer.OutMessageHeaderSize)
 	}
-	return fusekernel.OutHeader{
-		Len:    binary.LittleEndian.Uint32(buf[0:4]),
-		Error:  int32(binary.LittleEndian.Uint32(buf[4:8])),
-		Unique: binary.LittleEndian.Uint64(buf[8:16]),
-	}
+	return *(*fusekernel.OutHeader)(unsafe.Pointer(&buf[0]))
 }
 
 func newTestConnection(t *testing.T, errorLogger *log.Logger) (*Connection, int) {
 	t.Helper()
-	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_DGRAM, 0)
+	sockType := syscall.SOCK_DGRAM
+	if fusekernel.IsPlatformFuseT {
+		sockType = syscall.SOCK_STREAM
+	}
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, sockType, 0)
 	if err != nil {
 		t.Fatalf("Socketpair: %v", err)
 	}
@@ -231,6 +229,8 @@ func newTestConnection(t *testing.T, errorLogger *log.Logger) (*Connection, int)
 }
 
 func TestReadOpMalformedMessages(t *testing.T) {
+	// At least 4 bytes so OpRename clears the min-length check and reaches the
+	// NUL-separator split.
 	renameSingleNul := make([]byte, int(unsafe.Sizeof(fusekernel.RenameIn{}))+4)
 	copy(renameSingleNul[unsafe.Sizeof(fusekernel.RenameIn{}):], []byte("abc\x00"))
 
@@ -279,7 +279,7 @@ func TestReadOpMalformedMessages(t *testing.T) {
 				}
 			}
 
-			_, op, err := c.ReadOp()
+			ctx, op, err := c.ReadOp()
 			if err != nil {
 				t.Fatalf("ReadOp returned error: %v", err)
 			}
@@ -290,14 +290,21 @@ func TestReadOpMalformedMessages(t *testing.T) {
 			if lookup.Name != "ok.log" || lookup.OpContext.FuseID != 102 {
 				t.Fatalf("got lookup %+v, want Name=ok.log FuseID=102", lookup)
 			}
-			c.finishOp(fusekernel.OpLookup, 102)
 
-			out := readOutHeader(t, kernelFD)
-			if out.Unique != 101 || out.Error != -int32(syscall.EIO) {
-				t.Errorf("reply = %+v, want Unique=101 Error=%d", out, -int32(syscall.EIO))
+			wantReply := fusekernel.OutHeader{
+				Len:    uint32(buffer.OutMessageHeaderSize),
+				Error:  -int32(syscall.EIO),
+				Unique: 101,
+			}
+			if got := readOutHeader(t, kernelFD); got != wantReply {
+				t.Errorf("reply = %+v, want %+v", got, wantReply)
 			}
 			if !strings.Contains(errBuf.String(), "0x00000065") {
 				t.Errorf("error log missing request ID: %q", errBuf.String())
+			}
+
+			if err := c.Reply(ctx, syscall.ENOENT); err != nil {
+				t.Fatalf("Reply after recovery failed: %v", err)
 			}
 		})
 	}
@@ -320,7 +327,7 @@ func TestReadOpMalformedNoReplyOpSkipsReply(t *testing.T) {
 		}
 	}
 
-	_, op, err := c.ReadOp()
+	ctx, op, err := c.ReadOp()
 	if err != nil {
 		t.Fatalf("ReadOp returned error: %v", err)
 	}
@@ -328,13 +335,23 @@ func TestReadOpMalformedNoReplyOpSkipsReply(t *testing.T) {
 	if !ok || lookup.Name != "ok.log" || lookup.OpContext.FuseID != 203 {
 		t.Fatalf("got op %T (%+v), want LookUpInodeOp Name=ok.log FuseID=203", op, op)
 	}
-	c.finishOp(fusekernel.OpLookup, 203)
 
 	// The first reply on the socket must be for OpLookup 202, confirming no
 	// reply was sent for OpForget 201.
-	out := readOutHeader(t, kernelFD)
-	if out.Unique != 202 || out.Error != -int32(syscall.EIO) {
-		t.Errorf("first reply = %+v, want Unique=202 Error=%d", out, -int32(syscall.EIO))
+	wantReply := fusekernel.OutHeader{
+		Len:    uint32(buffer.OutMessageHeaderSize),
+		Error:  -int32(syscall.EIO),
+		Unique: 202,
+	}
+	if got := readOutHeader(t, kernelFD); got != wantReply {
+		t.Errorf("first reply = %+v, want %+v", got, wantReply)
+	}
+	if !strings.Contains(errBuf.String(), "0x000000c9") {
+		t.Errorf("error log missing OpForget request ID: %q", errBuf.String())
+	}
+
+	if err := c.Reply(ctx, syscall.ENOENT); err != nil {
+		t.Fatalf("Reply after recovery failed: %v", err)
 	}
 }
 
@@ -349,8 +366,18 @@ func TestReadOpMalformedInitReturnsError(t *testing.T) {
 		t.Fatalf("ReadOp returned nil error for malformed OpInit, want error")
 	}
 
-	out := readOutHeader(t, kernelFD)
-	if out.Unique != 1 || out.Error != -int32(syscall.EIO) {
-		t.Errorf("reply = %+v, want Unique=1 Error=%d", out, -int32(syscall.EIO))
+	wantReply := fusekernel.OutHeader{
+		Len:    uint32(buffer.OutMessageHeaderSize),
+		Error:  -int32(syscall.EIO),
+		Unique: 1,
+	}
+	if got := readOutHeader(t, kernelFD); got != wantReply {
+		t.Errorf("reply = %+v, want %+v", got, wantReply)
+	}
+	if c.inMessages.Get() == nil {
+		t.Errorf("inMsg was not returned to freelist")
+	}
+	if c.outMessages.Get() == nil {
+		t.Errorf("outMsg was not returned to freelist")
 	}
 }
