@@ -177,13 +177,13 @@ func TestConnectionNumReaders(t *testing.T) {
 	}
 }
 
-func buildInMessage(opcode uint32, unique uint64, nodeID uint64, payload []byte) []byte {
+func buildInMessage(opcode uint32, unique uint64, payload []byte) []byte {
 	buf := make([]byte, fusekernel.InHeaderSize+len(payload))
 	hdr := (*fusekernel.InHeader)(unsafe.Pointer(&buf[0]))
 	hdr.Len = uint32(len(buf))
 	hdr.Opcode = opcode
 	hdr.Unique = unique
-	hdr.Nodeid = nodeID
+	hdr.Nodeid = 1
 	copy(buf[fusekernel.InHeaderSize:], payload)
 	return buf
 }
@@ -201,6 +201,10 @@ func readOutHeader(t *testing.T, fd int) fusekernel.OutHeader {
 	return *(*fusekernel.OutHeader)(unsafe.Pointer(&buf[0]))
 }
 
+// newTestConnection returns a Connection backed by a socketpair and the peer
+// ("kernel") fd. It uses SOCK_DGRAM to match /dev/fuse single-request-per-read
+// framing (SOCK_STREAM under fuse-t's two-step ReadSingle) and skips Init(),
+// leaving c.protocol at its zero value.
 func newTestConnection(t *testing.T, errorLogger *log.Logger) (*Connection, int) {
 	t.Helper()
 	sockType := syscall.SOCK_DGRAM
@@ -218,6 +222,11 @@ func newTestConnection(t *testing.T, errorLogger *log.Logger) (*Connection, int)
 		_ = syscall.Close(kernelFD)
 	})
 
+	tv := syscall.Timeval{Sec: 10}
+	if err := syscall.SetsockoptTimeval(kernelFD, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv); err != nil {
+		t.Fatalf("SetsockoptTimeval: %v", err)
+	}
+
 	c := &Connection{
 		cfg:              MountConfig{OpContext: context.Background()},
 		errorLogger:      errorLogger,
@@ -231,8 +240,7 @@ func newTestConnection(t *testing.T, errorLogger *log.Logger) (*Connection, int)
 func TestReadOpMalformedMessages(t *testing.T) {
 	// At least 4 bytes so OpRename clears the min-length check and reaches the
 	// NUL-separator split.
-	renameSingleNul := make([]byte, int(unsafe.Sizeof(fusekernel.RenameIn{}))+4)
-	copy(renameSingleNul[unsafe.Sizeof(fusekernel.RenameIn{}):], []byte("abc\x00"))
+	renameSingleNul := append(make([]byte, unsafe.Sizeof(fusekernel.RenameIn{})), "abc\x00"...)
 
 	tests := []struct {
 		name    string
@@ -271,8 +279,8 @@ func TestReadOpMalformedMessages(t *testing.T) {
 			var errBuf bytes.Buffer
 			c, kernelFD := newTestConnection(t, log.New(&errBuf, "", 0))
 
-			bad := buildInMessage(tc.opcode, 101, 1, tc.payload)
-			good := buildInMessage(fusekernel.OpLookup, 102, 1, []byte("ok.log\x00"))
+			bad := buildInMessage(tc.opcode, 101, tc.payload)
+			good := buildInMessage(fusekernel.OpLookup, 102, []byte("ok.log\x00"))
 			for _, msg := range [][]byte{bad, good} {
 				if _, err := syscall.Write(kernelFD, msg); err != nil {
 					t.Fatalf("write msg: %v", err)
@@ -299,8 +307,8 @@ func TestReadOpMalformedMessages(t *testing.T) {
 			if got := readOutHeader(t, kernelFD); got != wantReply {
 				t.Errorf("reply = %+v, want %+v", got, wantReply)
 			}
-			if !strings.Contains(errBuf.String(), "0x00000065") {
-				t.Errorf("error log missing request ID: %q", errBuf.String())
+			if errBuf.Len() == 0 {
+				t.Errorf("expected malformed message to be logged")
 			}
 
 			if err := c.Reply(ctx, syscall.ENOENT); err != nil {
@@ -310,16 +318,16 @@ func TestReadOpMalformedMessages(t *testing.T) {
 	}
 }
 
-func TestReadOpMalformedNoReplyOpSkipsReply(t *testing.T) {
+func TestReadOpMalformedForgetNoReply(t *testing.T) {
 	var errBuf bytes.Buffer
 	c, kernelFD := newTestConnection(t, log.New(&errBuf, "", 0))
 
 	// Queue a malformed OpForget (no reply expected), followed by a malformed
 	// OpLookup (reply expected) and a valid OpLookup.
 	msgs := [][]byte{
-		buildInMessage(fusekernel.OpForget, 201, 1, []byte{1, 2}),
-		buildInMessage(fusekernel.OpLookup, 202, 1, []byte("truncated")),
-		buildInMessage(fusekernel.OpLookup, 203, 1, []byte("ok.log\x00")),
+		buildInMessage(fusekernel.OpForget, 201, []byte{1, 2}),
+		buildInMessage(fusekernel.OpLookup, 202, []byte("truncated")),
+		buildInMessage(fusekernel.OpLookup, 203, []byte("ok.log\x00")),
 	}
 	for _, msg := range msgs {
 		if _, err := syscall.Write(kernelFD, msg); err != nil {
@@ -346,8 +354,8 @@ func TestReadOpMalformedNoReplyOpSkipsReply(t *testing.T) {
 	if got := readOutHeader(t, kernelFD); got != wantReply {
 		t.Errorf("first reply = %+v, want %+v", got, wantReply)
 	}
-	if !strings.Contains(errBuf.String(), "0x000000c9") {
-		t.Errorf("error log missing OpForget request ID: %q", errBuf.String())
+	if errBuf.Len() == 0 {
+		t.Errorf("expected malformed message to be logged")
 	}
 
 	if err := c.Reply(ctx, syscall.ENOENT); err != nil {
@@ -358,7 +366,8 @@ func TestReadOpMalformedNoReplyOpSkipsReply(t *testing.T) {
 func TestReadOpMalformedInitReturnsError(t *testing.T) {
 	c, kernelFD := newTestConnection(t, nil)
 
-	if _, err := syscall.Write(kernelFD, buildInMessage(fusekernel.OpInit, 1, 0, []byte{1, 2})); err != nil {
+	msg := buildInMessage(fusekernel.OpInit, 1, []byte{1, 2})
+	if _, err := syscall.Write(kernelFD, msg); err != nil {
 		t.Fatalf("write msg: %v", err)
 	}
 

@@ -46,6 +46,9 @@ func convertInMessage(
 	case fusekernel.OpLookup:
 		buf := inMsg.ConsumeBytes(inMsg.Len())
 		n := len(buf)
+		// Also reject embedded NULs. On Linux < 6.14, a concurrent rename can
+		// rewrite an inline d_iname in place while a revalidate lookup is
+		// queued, leaving a shorter NUL-terminated name followed by stale bytes.
 		if n == 0 || bytes.IndexByte(buf, '\x00') != n-1 {
 			return nil, errors.New("Corrupt OpLookup")
 		}

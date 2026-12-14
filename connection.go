@@ -468,6 +468,10 @@ func (c *Connection) NumReaders() int {
 // context that should be used for work related to the op. It returns io.EOF if
 // the kernel has closed the connection.
 //
+// Malformed incoming messages (other than OpInit) are logged, answered with EIO
+// when the kernel expects a response, and skipped so callers such as ServeOps
+// keep running. A malformed OpInit returns an error after replying with EIO.
+//
 // If err != nil, the user is responsible for later calling c.Reply with the
 // returned context.
 //
@@ -544,6 +548,7 @@ func (c *Connection) rejectMalformedMessage(
 	}
 
 	// Do not reply to ops for which the kernel expects no response.
+	// Keep in sync with the no-response cases in kernelResponse (conversions.go).
 	switch opcode {
 	case fusekernel.OpForget, fusekernel.OpBatchForget, fusekernel.OpInterrupt:
 		return
@@ -558,6 +563,8 @@ func (c *Connection) rejectMalformedMessage(
 	h.Error = -int32(syscall.EIO)
 	h.Len = uint32(buffer.OutMessageHeaderSize)
 
+	// ENOENT means the kernel already dropped the request (e.g. it was
+	// interrupted).
 	if err := c.writeOutMessage(outMsg); err != nil && err != syscall.ENOENT {
 		if c.errorLogger != nil {
 			c.errorLogger.Printf(
