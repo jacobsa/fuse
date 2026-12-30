@@ -91,6 +91,9 @@ func (m *InMessage) Init(r io.Reader) error {
 	} else {
 		if f, ok := r.(*os.File); ok {
 			n, err = syscall.Read(int(f.Fd()), m.storage[:])
+			if n == 0 && err == nil && len(m.storage) > 0 {
+				err = io.EOF
+			}
 		} else {
 			n, err = r.Read(m.storage[:])
 		}
